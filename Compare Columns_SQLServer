@@ -1,0 +1,262 @@
+SET NOCOUNT ON;
+-- ====== Configure these ======
+DECLARE
+    @SrcDB    SYSNAME = N'SourceDB',     -- <- change
+    @SrcSchema SYSNAME = N'dbo',         -- <- change
+    @SrcTable SYSNAME = N'SourceTable',  -- <- change
+    @TgtDB    SYSNAME = N'TargetDB',     -- <- change
+    @TgtSchema SYSNAME = N'dbo',         -- <- change
+    @TgtTable SYSNAME = N'TargetTable',  -- <- change
+    @Execute  BIT     = 0;               -- 0 = preview only, 1 = execute
+
+-- Safety: build fully qualified object names
+DECLARE
+    @SrcFull NVARCHAR(500) = QUOTENAME(@SrcDB) + N'.' + QUOTENAME(@SrcSchema) + N'.' + QUOTENAME(@SrcTable),
+    @TgtFull NVARCHAR(500) = QUOTENAME(@TgtDB) + N'.' + QUOTENAME(@TgtSchema) + N'.' + QUOTENAME(@TgtTable);
+
+PRINT 'Source = ' + @SrcFull;
+PRINT 'Target = ' + @TgtFull;
+
+-- Get column metadata from source and target using sys catalog views
+;WITH SrcCols AS (
+    SELECT
+        c.name AS ColumnName,
+        t.name AS TypeName,
+        c.max_length,
+        c.precision,
+        c.scale,
+        c.is_nullable,
+        c.is_identity,
+        c.is_computed,
+        OBJECT_SCHEMA_NAME(c.object_id, DB_ID(@SrcDB)) AS SchemaName,
+        OBJECT_NAME(c.object_id, DB_ID(@SrcDB)) AS TableName,
+        dc.definition AS DefaultDefinition
+    FROM
+        sys.columns c
+        JOIN sys.types t
+            ON c.user_type_id = t.user_type_id
+        LEFT JOIN sys.default_constraints dc
+            ON c.default_object_id = dc.[object_id]
+    WHERE
+        c.object_id = OBJECT_ID(@SrcDB + N'.' + OBJECT_SCHEMA_NAME(c.object_id, DB_ID(@SrcDB)) + N'.' + OBJECT_NAME(c.object_id, DB_ID(@SrcDB)))
+        -- The above line ensures we look up columns within the given DB; we'll filter by object name below
+),
+FilterSrcCols AS (
+    -- Filter properly to just the specific table in the source DB
+    SELECT *
+    FROM (
+        SELECT
+            c.name AS ColumnName,
+            t.name AS TypeName,
+            c.max_length,
+            c.precision,
+            c.scale,
+            c.is_nullable,
+            c.is_identity,
+            c.is_computed,
+            s.name AS SchemaName,
+            o.name AS TableName,
+            dc.definition AS DefaultDefinition
+        FROM
+            -- use full cross-db names
+            -- Note: we must query the source DB's catalog explicitly using three-part names
+            -- The safe way is to use sys.objects/columns via the source db context using DB_ID
+            sys.databases sd
+            -- dummy join to allow DB_ID usage (not strictly necessary but keeps scope predictable)
+            RIGHT JOIN sys.objects o ON 1 = 1
+            -- we will instead read from the source DB using a direct query below
+            -- (we will not use this CTE content; instead we populate with explicit query)
+            /* placeholder */
+    ) x
+)
+-- Instead of the complicated above, we will directly select from the catalogs in the source and target DB using dynamic SQL into temp tables
+;
+
+-- Drop temp tables if exist
+IF OBJECT_ID('tempdb..#SrcCols') IS NOT NULL DROP TABLE #SrcCols;
+IF OBJECT_ID('tempdb..#TgtCols') IS NOT NULL DROP TABLE #TgtCols;
+
+-- Create temp table to hold columns
+CREATE TABLE #SrcCols (
+    ColumnName SYSNAME,
+    TypeName NVARCHAR(128),
+    MaxLength INT,
+    [Precision] INT,
+    Scale INT,
+    IsNullable BIT,
+    IsIdentity BIT,
+    IsComputed BIT,
+    DefaultDefinition NVARCHAR(MAX)
+);
+
+CREATE TABLE #TgtCols (
+    ColumnName SYSNAME
+);
+
+-- Insert source column metadata using dynamic SQL (explicitly run in source DB context)
+DECLARE @sql NVARCHAR(MAX);
+SET @sql = N'
+INSERT INTO tempdb..#SrcCols (ColumnName, TypeName, MaxLength, [Precision], Scale, IsNullable, IsIdentity, IsComputed, DefaultDefinition)
+SELECT
+    c.name,
+    t.name,
+    c.max_length,
+    c.precision,
+    c.scale,
+    c.is_nullable,
+    c.is_identity,
+    c.is_computed,
+    dc.definition
+FROM ' + QUOTENAME(@SrcDB) + N'.sys.columns c
+JOIN ' + QUOTENAME(@SrcDB) + N'.sys.objects o ON c.object_id = o.object_id
+JOIN ' + QUOTENAME(@SrcDB) + N'.sys.types t ON c.user_type_id = t.user_type_id
+LEFT JOIN ' + QUOTENAME(@SrcDB) + N'.sys.default_constraints dc ON c.default_object_id = dc.[object_id]
+WHERE o.type IN (''U'') -- user tables
+  AND OBJECT_SCHEMA_NAME(o.object_id, DB_ID(''' + @SrcDB + N''')) = ' + QUOTENAME(@SrcSchema,'''') + N'
+  AND o.name = ' + QUOTENAME(@SrcTable,'''') + N'
+ORDER BY c.column_id;
+';
+EXEC sp_executesql @sql;
+
+-- Insert target columns
+SET @sql = N'
+INSERT INTO tempdb..#TgtCols (ColumnName)
+SELECT c.name
+FROM ' + QUOTENAME(@TgtDB) + N'.sys.columns c
+JOIN ' + QUOTENAME(@TgtDB) + N'.sys.objects o ON c.object_id = o.object_id
+WHERE o.type = ''U''
+  AND OBJECT_SCHEMA_NAME(o.object_id, DB_ID(''' + @TgtDB + N''')) = ' + QUOTENAME(@TgtSchema,'''') + N'
+  AND o.name = ' + QUOTENAME(@TgtTable,'''') + N';
+';
+EXEC sp_executesql @sql;
+
+-- Now build the ALTER TABLE ADD statements for columns present in source but missing in target
+DECLARE @AlterStatements TABLE (seq INT IDENTITY(1,1), stmt NVARCHAR(MAX), warning NVARCHAR(MAX));
+DECLARE @colname SYSNAME, @typename NVARCHAR(128);
+DECLARE @maxlen INT, @prec INT, @scale INT, @is_nullable BIT, @is_identity BIT, @is_computed BIT;
+DECLARE @def NVARCHAR(MAX);
+
+DECLARE col_cursor CURSOR FOR
+SELECT ColumnName, TypeName, MaxLength, [Precision], Scale, IsNullable, IsIdentity, IsComputed, DefaultDefinition
+FROM #SrcCols s
+WHERE NOT EXISTS (SELECT 1 FROM #TgtCols t WHERE t.ColumnName = s.ColumnName)
+ORDER BY ColumnName;  -- preserve alphabetical; change if you want original order
+
+OPEN col_cursor;
+FETCH NEXT FROM col_cursor INTO @colname, @typename, @maxlen, @prec, @scale, @is_nullable, @is_identity, @is_computed, @def;
+
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    DECLARE @colDef NVARCHAR(MAX) = N'';
+    DECLARE @warn NVARCHAR(MAX) = N'';
+
+    IF @is_computed = 1
+    BEGIN
+        SET @warn = N'Column ' + QUOTENAME(@colname) + N' is COMPUTED in source; skipping.';
+        INSERT INTO @AlterStatements (stmt, warning) VALUES (N'', @warn);
+        FETCH NEXT FROM col_cursor INTO @colname, @typename, @maxlen, @prec, @scale, @is_nullable, @is_identity, @is_computed, @def;
+        CONTINUE;
+    END
+
+    -- Reconstruct data type with precision/scale/length
+    IF @typename IN (N'varchar', N'nvarchar', N'char', N'nchar', N'binary', N'varbinary')
+    BEGIN
+        DECLARE @lenDisplay NVARCHAR(20);
+        IF @maxlen = -1
+            SET @lenDisplay = N'(MAX)';
+        ELSE
+        BEGIN
+            -- max_length stored in bytes; for nvarchar/nchar divide by 2
+            IF @typename IN (N'nvarchar', N'nchar')
+                SET @lenDisplay = N'(' + CAST(@maxlen/2 AS NVARCHAR(10)) + N')';
+            ELSE
+                SET @lenDisplay = N'(' + CAST(@maxlen AS NVARCHAR(10)) + N')';
+        END
+        SET @colDef = QUOTENAME(@colname) + N' ' + @typename + @lenDisplay;
+    END
+    ELSE IF @typename IN (N'decimal', N'numeric')
+    BEGIN
+        SET @colDef = QUOTENAME(@colname) + N' ' + @typename + N'(' + CAST(@prec AS NVARCHAR(10)) + N',' + CAST(@scale AS NVARCHAR(10)) + N')';
+    END
+    ELSE IF @typename IN (N'time', N'datetime2', N'datetimeoffset')
+    BEGIN
+        SET @colDef = QUOTENAME(@colname) + N' ' + @typename + N'(' + CAST(@scale AS NVARCHAR(10)) + N')';
+    END
+    ELSE
+    BEGIN
+        SET @colDef = QUOTENAME(@colname) + N' ' + @typename;
+    END
+
+    -- Identity warning (we do not create identity here to avoid unexpected effects)
+    IF @is_identity = 1
+    BEGIN
+        SET @warn = ISNULL(@warn + ' ', N'') + N'Source column is IDENTITY; new column will be created WITHOUT identity property.';
+    END
+
+    -- Nullability and default handling:
+    IF @is_nullable = 1
+    BEGIN
+        SET @colDef = @colDef + N' NULL';
+    END
+    ELSE
+    BEGIN
+        -- If source is NOT NULL, check whether source has a default. If yes, we'll add the column with DEFAULT so that adding NOT NULL succeeds.
+        IF @def IS NOT NULL
+        BEGIN
+            -- Default definition often includes surrounding parentheses; use as-is but ensure valid
+            SET @colDef = @colDef + N' NOT NULL DEFAULT ' + @def;
+        END
+        ELSE
+        BEGIN
+            -- We cannot add NOT NULL column without default to an existing table with data.
+            -- Safer to add as NULL and then optionally update/alter later once filled.
+            SET @colDef = @colDef + N' NULL';
+            SET @warn = ISNULL(@warn + ' ', N'') + N'Source column is NOT NULL but has no DEFAULT; added as NULL. You may need to populate and ALTER to NOT NULL';
+        END
+    END
+
+    DECLARE @stmt NVARCHAR(MAX) = N'ALTER TABLE ' + @TgtFull + N' ADD ' + @colDef + N';';
+    INSERT INTO @AlterStatements (stmt, warning) VALUES (@stmt, @warn);
+
+    FETCH NEXT FROM col_cursor INTO @colname, @typename, @maxlen, @prec, @scale, @is_nullable, @is_identity, @is_computed, @def;
+END
+
+CLOSE col_cursor;
+DEALLOCATE col_cursor;
+
+-- Show preview
+SELECT seq, stmt, warning FROM @AlterStatements ORDER BY seq;
+
+-- Execute if requested
+IF @Execute = 1
+BEGIN
+    DECLARE @s NVARCHAR(MAX);
+    DECLARE @seq INT, @w NVARCHAR(MAX);
+    DECLARE exec_cursor CURSOR FOR SELECT seq, stmt, warning FROM @AlterStatements WHERE LEN(stmt) > 0 ORDER BY seq;
+    OPEN exec_cursor;
+    FETCH NEXT FROM exec_cursor INTO @seq, @s, @w;
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        PRINT 'Executing: ' + @s;
+        BEGIN TRY
+            EXEC sp_executesql @s;
+            PRINT 'Success for seq ' + CAST(@seq AS NVARCHAR(10));
+            IF @w IS NOT NULL AND LEN(@w) > 0 PRINT 'WARN: ' + @w;
+        END TRY
+        BEGIN CATCH
+            PRINT 'ERROR executing seq ' + CAST(@seq AS NVARCHAR(10)) + ': ' + ERROR_MESSAGE();
+            -- decide: continue with next or stop. We'll continue.
+        END CATCH;
+        FETCH NEXT FROM exec_cursor INTO @seq, @s, @w;
+    END
+    CLOSE exec_cursor;
+    DEALLOCATE exec_cursor;
+END
+ELSE
+BEGIN
+    PRINT 'Preview mode (no changes applied). Set @Execute = 1 to execute the above ALTER statements.';
+END
+
+-- Cleanup
+DROP TABLE #SrcCols;
+DROP TABLE #TgtCols;
