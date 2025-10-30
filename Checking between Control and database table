@@ -92,3 +92,91 @@ SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE
 FROM INFORMATION_SCHEMA.COLUMNS
 WHERE TABLE_NAME = 'Employee';
 
+
+--Step3 modification
+DECLARE  
+    @TableName NVARCHAR(100),
+    @ColumnName NVARCHAR(100),
+    @DataType NVARCHAR(50),
+    @IsNullable NVARCHAR(10),
+    @AlterSQL NVARCHAR(MAX),
+    @BackupSQL NVARCHAR(MAX),
+    @BackupTable NVARCHAR(150),
+    @ControlColCount INT,
+    @ActualColCount INT;
+
+-- Get distinct tables from control table
+DECLARE TableCursor CURSOR FOR
+SELECT DISTINCT TableName FROM Control_Table;
+
+OPEN TableCursor;
+FETCH NEXT FROM TableCursor INTO @TableName;
+
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    PRINT 'Processing Table: ' + @TableName;
+
+    -- Get control column count
+    SELECT @ControlColCount = COUNT(*) 
+    FROM Control_Table WHERE TableName = @TableName;
+
+    -- Get actual column count
+    SELECT @ActualColCount = COUNT(*) 
+    FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = @TableName;
+
+    PRINT 'Control Columns: ' + CAST(@ControlColCount AS VARCHAR(10)) + 
+          ' | Actual Columns: ' + CAST(@ActualColCount AS VARCHAR(10));
+
+    IF @ControlColCount > @ActualColCount
+    BEGIN
+        -- Take backup first
+        SET @BackupTable = @TableName + '_Backup_' + CONVERT(VARCHAR(8), GETDATE(), 112);
+        SET @BackupSQL = 'SELECT * INTO ' + @BackupTable + ' FROM ' + @TableName + ';';
+        PRINT 'Creating backup table: ' + @BackupTable;
+        EXEC sp_executesql @BackupSQL;
+
+        -- Loop through columns and add missing ones
+        DECLARE ColumnCursor CURSOR FOR
+        SELECT ColumnName, DataType, IsNullable
+        FROM Control_Table WHERE TableName = @TableName;
+
+        OPEN ColumnCursor;
+        FETCH NEXT FROM ColumnCursor INTO @ColumnName, @DataType, @IsNullable;
+
+        WHILE @@FETCH_STATUS = 0
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 
+                FROM INFORMATION_SCHEMA.COLUMNS 
+                WHERE TABLE_NAME = @TableName 
+                  AND COLUMN_NAME = @ColumnName
+            )
+            BEGIN
+                SET @AlterSQL = 'ALTER TABLE ' + @TableName + 
+                                ' ADD ' + @ColumnName + ' ' + @DataType + ' ' + @IsNullable + ';';
+                PRINT 'Adding column: ' + @ColumnName;
+                EXEC sp_executesql @AlterSQL;
+            END
+            ELSE
+            BEGIN
+                PRINT 'Column already exists: ' + @ColumnName;
+            END
+
+            FETCH NEXT FROM ColumnCursor INTO @ColumnName, @DataType, @IsNullable;
+        END
+
+        CLOSE ColumnCursor;
+        DEALLOCATE ColumnCursor;
+    END
+    ELSE
+    BEGIN
+        PRINT 'No new columns in Control_Table for: ' + @TableName + ' → Skipping backup and alter.';
+    END
+
+    FETCH NEXT FROM TableCursor INTO @TableName;
+END
+
+CLOSE TableCursor;
+DEALLOCATE TableCursor;
+
+
