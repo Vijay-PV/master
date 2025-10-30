@@ -1,0 +1,94 @@
+---
+
+🧩 Step 1: Example Control Table Structure
+
+CREATE TABLE Control_Table (
+    TableName NVARCHAR(100),
+    ColumnName NVARCHAR(100),
+    DataType NVARCHAR(50),
+    IsNullable NVARCHAR(10) -- 'NULL' or 'NOT NULL'
+);
+
+🧠 Example Data:
+
+INSERT INTO Control_Table (TableName, ColumnName, DataType, IsNullable)
+VALUES 
+('Employee', 'EmpID', 'INT', 'NOT NULL'),
+('Employee', 'EmpName', 'VARCHAR(100)', 'NULL'),
+('Employee', 'EmpSalary', 'DECIMAL(10,2)', 'NULL'),
+('Employee', 'EmpDept', 'VARCHAR(50)', 'NOT NULL');
+
+
+---
+
+🧩 Step 2: Backup Existing Table Before Altering
+
+> Creates a shadow backup table like Employee_Backup_20251030 with same structure & data.
+
+
+
+DECLARE @TableName NVARCHAR(100) = 'Employee';
+DECLARE @BackupTable NVARCHAR(150);
+
+SET @BackupTable = @TableName + '_Backup_' + CONVERT(VARCHAR(8), GETDATE(), 112);
+
+DECLARE @SQL NVARCHAR(MAX) = '
+SELECT * INTO ' + @BackupTable + ' FROM ' + @TableName + ';
+';
+PRINT @SQL;
+EXEC sp_executesql @SQL;
+
+PRINT 'Backup created successfully as ' + @BackupTable;
+
+
+---
+Step 3
+
+DECLARE 
+    @TableName NVARCHAR(100) = 'Employee',
+    @ColumnName NVARCHAR(100),
+    @DataType NVARCHAR(50),
+    @IsNullable NVARCHAR(10),
+    @AlterSQL NVARCHAR(MAX);
+
+DECLARE ColumnCursor CURSOR FOR
+SELECT ColumnName, DataType, IsNullable
+FROM Control_Table
+WHERE TableName = @TableName;
+
+OPEN ColumnCursor;
+FETCH NEXT FROM ColumnCursor INTO @ColumnName, @DataType, @IsNullable;
+
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    -- Check if column already exists
+    IF NOT EXISTS (
+        SELECT 1 
+        FROM INFORMATION_SCHEMA.COLUMNS 
+        WHERE TABLE_NAME = @TableName 
+          AND COLUMN_NAME = @ColumnName
+    )
+    BEGIN
+        SET @AlterSQL = '
+        ALTER TABLE ' + @TableName + '
+        ADD ' + @ColumnName + ' ' + @DataType + ' ' + @IsNullable + ';
+        ';
+        PRINT 'Adding column: ' + @ColumnName;
+        EXEC sp_executesql @AlterSQL;
+    END
+    ELSE
+    BEGIN
+        PRINT 'Column already exists: ' + @ColumnName;
+    END;
+
+    FETCH NEXT FROM ColumnCursor INTO @ColumnName, @DataType, @IsNullable;
+END;
+
+CLOSE ColumnCursor;
+DEALLOCATE ColumnCursor;
+
+--4 verify changes 
+SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE
+FROM INFORMATION_SCHEMA.COLUMNS
+WHERE TABLE_NAME = 'Employee';
+
